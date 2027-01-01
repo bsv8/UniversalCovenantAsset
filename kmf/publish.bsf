@@ -1,0 +1,3 @@
+// Commit the post and template in the signed successor. Preserve settings.
+OP_TOALTSTACK OP_NIP OP_NIP OP_FROMALTSTACK
+OP_2 OP_PICK OP_4 OP_PICK OP_BIN2NUM

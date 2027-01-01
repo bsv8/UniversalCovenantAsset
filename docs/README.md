@@ -1,10 +1,12 @@
 # Universal Covenant Asset（UCA）
 
+[资产与签名 MAP 的划分依据](资产与记录.md) · [KMP 与动态 KV 记录](签名记录.md) · [KMF 与全文修订](签名记录.md#kmf-v2-频道合约)
+
 UCA 用同一段 Bitcoin Script 计算资产的下一状态。钱包在本地运行它，得到应生成的输出和需要的签名。花费时，当前 UTXO 的锁定脚本再次运行这段代码，核对实际交易是否交付相同的资产、付足款项并满足授权条件。
 
 **UCA V1 采用每个输出一条 MAP SET，合约使用 role=contract，发行声明使用 role=genesis。** 合约锁定脚本布局为 `<Covenant Program> OP_RETURN <MAP>`。所有字段均由子协议显式声明。子协议定义持有关系、授权依据和收款人，UCA 公共协议头不要求 `owner`。
 
-**Go 提供两种模板。** kmn 通过 manifest 加载单一 owner 模板，Go 和 TypeScript 都支持。使用 [Go 登记树模板](登记树模板.md) 的 [UFT V1](../../UniversalFungibleToken/docs/README.md) 从叶子或发行字段确定签名和回款对象，无需全局 owner。Registry 暂无 TypeScript 实现。详见[布局与更新](交易布局与调用约定.md#全量-map-布局)和[索引能力](钱包接入与验证.md#map-发现与索引)。
+**Go 提供两种模板。** kmn 通过 manifest 加载单一 owner 模板，Go 和 TypeScript 都支持。使用 [Go 登记树模板](登记树模板.md) 的 [UFT V1 与 V2](../../UniversalFungibleToken/docs/README.md) 从叶子或发行字段确定签名和回款对象，无需全局 owner。Registry 暂无 TypeScript 实现。详见[布局与更新](交易布局与调用约定.md#全量-map-布局)和[索引能力](钱包接入与验证.md#map-发现与索引)。
 
 Go 和 TypeScript 模板与 [kmn](../../BSV8_Engineering/docs/KeymasterNameProtocol/README.md) 共用这一布局。两端都按字段名访问内存数据。Program.Read 只接受与当前模板逐字节匹配的输出。
 

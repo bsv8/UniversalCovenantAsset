@@ -18,11 +18,40 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 )
 
+// WithCarrier binds the amount to this program without restricting the terminal payout.
+func (p *Program) WithCarrier(value uint64) *Program {
+	q := *p
+	q.carrier = value
+	return &q
+}
+
+// WithCosignedBurn restricts the program to one terminal method, one
+// input and one net payment to the authenticated role after the burn marker.
+func (p *Program) WithCosignedBurn(id int, key []byte) (*Program, error) {
+	if id < 0 || id >= len(p.methods) || !p.methods[id].Terminal || slices.ContainsFunc(p.methods, func(m method) bool { return m.Cosigner != "" }) || len(key) != 33 || p.carrier == 0 || p.carrier > 2100000000000000 {
+		return nil, errors.New("invalid cosigned burn parameters")
+	}
+	if _, err := ec.ParsePubKey(key); err != nil {
+		return nil, err
+	}
+	q := *p
+	q.cosigner = bytes.Clone(key)
+	q.terminalID = id
+	return &q, nil
+}
+
+func (p *Program) value() uint64 {
+	if p.carrier == 0 {
+		return 1
+	}
+	return p.carrier
+}
+
 type Asset map[string][]byte
 type Result struct {
 	Next    Asset
 	Payment uint64
-	// 0: no asset signature, 1: owner.
+	// 0: no asset signature, 1: configured signer, 2: issuer for a terminal method.
 	Authorization byte
 	Outputs       []*tx.TransactionOutput
 }
@@ -104,7 +133,7 @@ func (p *Program) DescribeAsset(a Asset) (string, error) {
 // issuer, certificate and issuance history belongs to the asset protocol.
 func (p *Program) Read(o *tx.TransactionOutput) (Asset, error) {
 	invalid := errors.New("not a canonical UCA output")
-	if o == nil || o.Satoshis != 1 || o.LockingScript == nil {
+	if o == nil || o.Satoshis != p.value() || o.LockingScript == nil {
 		return Asset{}, invalid
 	}
 	c, e := script.DecodeScript(*o.LockingScript, script.DecodeOptionsParseOpReturn)
@@ -126,7 +155,7 @@ func (p *Program) Read(o *tx.TransactionOutput) (Asset, error) {
 }
 
 func (p *Program) arguments(id int, args [][]byte) ([]byte, error) {
-	if id < 0 || id >= len(p.methods) || len(args) != len(p.methods[id].args) {
+	if (p.cosigner != nil && id != p.terminalID) || id < 0 || id >= len(p.methods) || len(args) != len(p.methods[id].args) {
 		return nil, errors.New("unknown method or wrong arity")
 	}
 	for i, f := range p.methods[id].args {
@@ -192,19 +221,32 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 		}
 		next[f.Name] = bytes.Clone(stack[i])
 	}
+	if h.Terminal {
+		auth := stack[n+1]
+		if len(stack[n]) != 0 || len(auth) != 1 || (auth[0] != 1 && (auth[0] != 2 || p.issuer < 0 || h.Signer != "")) {
+			return r, errors.New("invalid terminal result")
+		}
+		r.Authorization = auth[0]
+		r.Outputs = []*tx.TransactionOutput{p.terminalOutput()}
+		return r, nil
+	}
 	r.Next = next
 	lock, e := p.Lock(r.Next)
 	if e != nil {
 		return Result{}, e
 	}
-	r.Outputs = []*tx.TransactionOutput{{Satoshis: 1, LockingScript: lock}}
+	r.Outputs = []*tx.TransactionOutput{{Satoshis: p.value(), LockingScript: lock}}
 	if v := stack[n]; len(v) != 0 {
 		if len(v) != 8 || binary.LittleEndian.Uint64(v) >= 1<<53 {
 			return Result{}, errors.New("invalid payment")
 		}
 		r.Payment = binary.LittleEndian.Uint64(v)
 		if r.Payment > 0 {
-			key, e := ec.ParsePubKey(a["owner"])
+			name := h.Payee
+			if name == "" {
+				name = p.spec.State[p.owner].Name
+			}
+			key, e := ec.ParsePubKey(a[name])
 			if e != nil {
 				return Result{}, e
 			}
@@ -231,6 +273,24 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 // Unlock accepts signatures over the final transaction. It checks the full
 // locking script, including the independently reconstructed successor.
 func (p *Program) Unlock(t *tx.Transaction, id int, args [][]byte, ownerSig []byte) error {
+	return p.unlock(t, id, args, ownerSig, nil)
+}
+
+func (p *Program) UnlockCosignedBurn(t *tx.Transaction, args [][]byte, actorSig, secondSig []byte) error {
+	if p.cosigner == nil || len(secondSig) == 0 {
+		return errors.New("missing cosigner or signature")
+	}
+	return p.unlock(t, p.terminalID, args, actorSig, secondSig)
+}
+
+// UnlockJoint attaches the independent signature declared by a method.
+func (p *Program) UnlockJoint(t *tx.Transaction, id int, args [][]byte, sig, second []byte) error {
+	if id < 0 || id >= len(p.methods) || p.methods[id].Cosigner == "" {
+		return errors.New("method has no cosigner")
+	}
+	return p.unlock(t, id, args, sig, second)
+}
+func (p *Program) unlock(t *tx.Transaction, id int, args [][]byte, ownerSig, secondSig []byte) error {
 	if t == nil || len(t.Inputs) == 0 {
 		return errors.New("missing asset input")
 	}
@@ -260,6 +320,14 @@ func (p *Program) Unlock(t *tx.Transaction, id int, args [][]byte, ownerSig []by
 		return e
 	}
 	t.Inputs[0].UnlockingScript = asm(tail, ownerSig, pushValue(bytes.Join(args, nil)), id, prev, pre)
+	if p.cosigner != nil || p.methods[id].Cosigner != "" {
+		if len(secondSig) == 0 {
+			return errors.New("missing cosignature")
+		}
+		if err := t.Inputs[0].UnlockingScript.AppendPushData(secondSig); err != nil {
+			return err
+		}
+	}
 	return VerifyInput(t, 0)
 }
 

@@ -1,0 +1,4 @@
+kind: record
+protocol: kmf
+version: 1
+dynamic: {key: string, value: string}

@@ -23,12 +23,15 @@ type Field struct {
 	Length     int
 }
 type Method struct {
-	Handler   string
-	State     []string
-	Arguments []string
+	Handler                 string
+	Signer, Payee, Cosigner string
+	Terminal                bool
+	State                   []string
+	Arguments               []string
 }
 type manifest struct {
 	assembly.Options `yaml:",inline"`
+	Controller       string
 	State            []Field
 	Methods          map[int]Method
 }
@@ -39,12 +42,16 @@ type method struct {
 	code   *script.Script
 }
 type Program struct {
-	spec     manifest
-	methods  []method
-	owner    int
-	defaults Asset
-	layout   []mapField
-	mapSize  int // encoded mutable MAP suffix
+	cosigner   []byte
+	terminalID int
+	carrier    uint64
+	spec       manifest
+	methods    []method
+	owner      int
+	issuer     int
+	defaults   Asset
+	layout     []mapField
+	mapSize    int // encoded mutable MAP suffix
 }
 
 var ident = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_]{0,31}$")
@@ -64,6 +71,8 @@ func field(f Field) (Field, error) {
 		f.Length = 33
 	case "uint64":
 		f.Length = 8
+	case "bytes32":
+		f.Length = 32
 	case "bytes64":
 		f.Length = 64
 	default:
@@ -87,7 +96,11 @@ func Load(files fs.FS) (*Program, error) {
 	if d.Decode(new(any)) != io.EOF || len(m.State) == 0 || len(m.State) > 16 || len(m.Methods) == 0 || len(m.Methods) > 16 {
 		return nil, fmt.Errorf("invalid manifest")
 	}
-	p := &Program{spec: m, owner: -1, defaults: Asset{}}
+	p := &Program{spec: m, issuer: -1, owner: -1, defaults: Asset{}}
+	controller := m.Controller
+	if controller == "" {
+		controller = "owner"
+	}
 	seen := map[string]bool{}
 	for i, f := range m.State {
 		if !ident.MatchString(f.Name) || seen[f.Name] {
@@ -98,7 +111,10 @@ func Load(files fs.FS) (*Program, error) {
 		if e != nil {
 			return nil, e
 		}
-		if f.Name == "owner" && f.Type == "publicKey" {
+		if f.Name == "issuer" && f.Type == "publicKey" {
+			p.issuer = i
+		}
+		if f.Name == controller && f.Type == "publicKey" {
 			p.owner = i
 		}
 		p.spec.State[i] = f
@@ -130,12 +146,23 @@ func Load(files fs.FS) (*Program, error) {
 		}
 	}
 	if p.owner < 0 {
-		return nil, fmt.Errorf("owner publicKey required")
+		return nil, fmt.Errorf("controller publicKey required")
 	}
 	for i := 0; i < len(m.Methods); i++ {
 		v := m.Methods[i]
 		if !ident.MatchString(v.Handler) || len(v.Arguments) > 16 {
 			return nil, fmt.Errorf("invalid or missing handler %d", i)
+		}
+		if v.Terminal && (len(p.defaults["protocol"]) == 0 || len(p.defaults["version"]) != 1) {
+			return nil, fmt.Errorf("terminal requires protocol/version defaults")
+		}
+		for _, name := range []string{v.Signer, v.Payee, v.Cosigner} {
+			if name != "" && slices.IndexFunc(m.State, func(f Field) bool { return f.Name == name && f.Type == "publicKey" }) < 0 {
+				return nil, fmt.Errorf("invalid key field %q", name)
+			}
+		}
+		if v.Terminal && v.Payee != "" {
+			return nil, fmt.Errorf("terminal has no successor payment")
 		}
 		h := method{Method: v}
 		for _, name := range v.State {
@@ -172,7 +199,7 @@ func Load(files fs.FS) (*Program, error) {
 func compileASM(src string, depth, want int) (*script.Script, error) {
 	for _, op := range strings.Fields(src) {
 		switch op {
-		case "OP_DROP", "OP_VERIFY", "OP_DUP", "OP_NIP", "OP_CAT", "OP_NUM2BIN", "OP_GREATERTHAN", "OP_ADD", "OP_SUB", "OP_EQUAL", "OP_SWAP", "OP_SPLIT", "OP_ROT", "OP_BIN2NUM", "OP_HASH256", "OP_1ADD", "OP_TOALTSTACK", "OP_FROMALTSTACK", "OP_PICK":
+		case "OP_IF", "OP_ELSE", "OP_ENDIF", "OP_DROP", "OP_VERIFY", "OP_DUP", "OP_NIP", "OP_CAT", "OP_NUM2BIN", "OP_GREATERTHAN", "OP_ADD", "OP_SUB", "OP_EQUAL", "OP_SWAP", "OP_SPLIT", "OP_ROT", "OP_BIN2NUM", "OP_HASH256", "OP_1ADD", "OP_TOALTSTACK", "OP_FROMALTSTACK", "OP_PICK":
 		default:
 			if _, ok := assembly.Number(op); !ok {
 				return nil, fmt.Errorf("unsupported opcode %q", op)

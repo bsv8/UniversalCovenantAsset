@@ -24,6 +24,9 @@ func header(protocol string, version byte, role string) []MAPField {
 
 // GenesisMAP constructs the unspendable declaration, separate from the contract.
 func GenesisMAP(protocol string, version byte, fields ...MAPField) (*script.Script, error) {
+	return declaration(protocol, version, "genesis", fields...)
+}
+func declaration(protocol string, version byte, role string, fields ...MAPField) (*script.Script, error) {
 	s := script.Script{script.OpFALSE, script.OpRETURN}
 	for _, v := range [][]byte{[]byte(mapAddress), []byte("SET")} {
 		if err := s.AppendPushData(v); err != nil {
@@ -31,7 +34,7 @@ func GenesisMAP(protocol string, version byte, fields ...MAPField) (*script.Scri
 		}
 	}
 	seen := map[string]bool{}
-	for _, f := range append(header(protocol, version, "genesis"), fields...) {
+	for _, f := range append(header(protocol, version, role), fields...) {
 		if seen[f.Key] || !ident.MatchString(f.Key) {
 			return nil, errors.New("invalid MAP key")
 		}
@@ -50,7 +53,7 @@ func GenesisMAP(protocol string, version byte, fields ...MAPField) (*script.Scri
 // contract and issuance signature before trusting the values.
 func ReadMAP(s *script.Script, protocol string, version byte, role string, keys ...string) (Asset, error) {
 	bad := errors.New("unexpected UCA MAP")
-	if s == nil || (role != "contract" && role != "genesis") {
+	if s == nil || (role != "contract" && role != "genesis" && role != "burn") {
 		return nil, bad
 	}
 	ops, e := script.DecodeScript(*s, script.DecodeOptionsParseOpReturn)
@@ -59,7 +62,7 @@ func ReadMAP(s *script.Script, protocol string, version byte, role string, keys 
 	if e != nil || i < 1 || ops[i].Op != script.OpRETURN || string(ops[i+1].Data) != mapAddress || string(ops[i+2].Data) != "SET" {
 		return nil, bad
 	}
-	if role == "genesis" && (i != 1 || ops[0].Op != script.OpFALSE) {
+	if role != "contract" && (i != 1 || ops[0].Op != script.OpFALSE) {
 		return nil, bad
 	}
 	ops = ops[i+3:]

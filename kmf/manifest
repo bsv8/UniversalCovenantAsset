@@ -1,0 +1,20 @@
+state:
+  - {name: app, type: string, default: uca}
+  - {name: standardVersion, type: uint8, default: 1}
+  - {name: protocol, type: string, default: kmf}
+  - {name: version, type: uint8, default: 2}
+  - {name: role, type: string, default: contract}
+  - {name: owner, type: publicKey}
+  - {name: price, type: uint64, default: 0}
+  - {name: ownerOnly, type: uint8}
+  - {name: publishFee, type: uint64}
+  - {name: profile, type: bytes32}
+  - {name: post, type: bytes32}
+  - {name: template, type: bytes64}
+methods:
+  0: {handler: TRANSFER, state: [owner, price], arguments: [publicKey]}
+  1: {handler: LIST, state: [price], arguments: [uint64]}
+  2: {handler: BUY, state: [owner, price], arguments: [publicKey]}
+  3: {handler: BURN, terminal: true}
+  4: {handler: UPDATE, state: [ownerOnly, publishFee, profile], arguments: [uint8, uint64, bytes32]}
+  5: {handler: PUBLISH, state: [ownerOnly, publishFee, post, template], arguments: [bytes32, bytes64]}

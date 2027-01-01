@@ -1,10 +1,12 @@
 package uca
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/script"
+	tx "github.com/bsv-blockchain/go-sdk/transaction"
 )
 
 const mapAddress = "1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5"
@@ -109,23 +111,96 @@ func (p *Program) merge(h method) *script.Script {
 
 // Stack after extraction: tail ownerSig args id prevouts preimage MAP.
 func (p *Program) template() *script.Script {
-	owner := p.layout[p.owner].offset
+	// Select keys from the spent state, before any field replacement.
+	key := func(depth int, name string) *script.Script {
+		idx := p.owner
+		if name != "" {
+			idx = slices.IndexFunc(p.spec.State, func(f Field) bool { return f.Name == name })
+		}
+		return slice(depth, p.layout[idx].offset, 33)
+	}
+	choose := func(depth int, pay bool) *script.Script {
+		out := key(depth, "")
+		for id, m := range p.methods {
+			name := m.Signer
+			if pay {
+				name = m.Payee
+			}
+			if !m.Terminal && name != "" {
+				out = asm(pick(depth+3), id, "OP_NUMEQUAL OP_IF", key(depth, name), "OP_ELSE", out, "OP_ENDIF")
+			}
+		}
+		return out
+	}
 	prefix := asm("OP_DEPTH", 6, "OP_NUMEQUALVERIFY", pick(5), "OP_SIZE", 68, "OP_LESSTHANOREQUAL OP_VERIFY OP_DROP",
 		preimageCheck(), "OP_DUP OP_SIZE", 52+p.mapSize, "OP_SUB OP_SPLIT OP_NIP", p.mapSize, "OP_SPLIT OP_DROP",
 		pick(2), "OP_HASH256", slice(2, 4, 32), "OP_EQUALVERIFY",
 		slice(2, 0, 36), slice(2, 68, 36), "OP_EQUALVERIFY",
 		pick(1), "OP_SIZE", 40, "OP_SUB OP_SPLIT OP_NIP", 32, "OP_SPLIT OP_DROP OP_TOALTSTACK")
 	// Match exact boolean encodings, including when minimal-if policy is absent.
-	auth := asm("OP_DUP OP_1 OP_EQUAL OP_IF OP_DROP", pick(7), "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT", slice(3, owner, 33), "OP_CHECKSIGVERIFY OP_ELSE OP_0 OP_EQUALVERIFY", pick(7), "OP_0 OP_EQUALVERIFY OP_ENDIF")
-	// Payment is empty or an eight-byte amount to the previous owner.
+	auth := asm("OP_DUP OP_1 OP_EQUAL OP_IF OP_DROP", pick(7), "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT", choose(3, false), "OP_CHECKSIGVERIFY OP_ELSE OP_0 OP_EQUALVERIFY", pick(7), "OP_0 OP_EQUALVERIFY OP_ENDIF")
+	// Payment is empty or an eight-byte amount to the selected previous key.
 	payout := asm("OP_DUP OP_BIN2NUM OP_0 OP_NUMNOTEQUAL OP_IF", checkField(0, Field{Type: "uint64", Length: 8}),
-		"1976a914 OP_CAT", slice(2, owner, 33), "OP_HASH160 OP_CAT 88ac OP_CAT OP_ELSE OP_DROP OP_0 OP_ENDIF OP_TOALTSTACK")
+		"1976a914 OP_CAT", choose(2, true), "OP_HASH160 OP_CAT 88ac OP_CAT OP_ELSE OP_DROP OP_0 OP_ENDIF OP_TOALTSTACK")
 	// Retain CompactSize, code, OP_RETURN and the MAP address and SET.
 	suffix := asm(pick(2), 104, "OP_SPLIT OP_NIP OP_SIZE", 52+p.mapSize,
 		"OP_SUB OP_SPLIT OP_DROP OP_SWAP OP_CAT",
-		[]byte{1, 0, 0, 0, 0, 0, 0, 0}, "OP_SWAP OP_CAT OP_FROMALTSTACK OP_CAT", pick(7),
+		binary.LittleEndian.AppendUint64(nil, p.value()), "OP_SWAP OP_CAT OP_FROMALTSTACK OP_CAT", pick(7),
 		"OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE")
-	return asm(prefix, p.dispatch(), auth, payout, suffix)
+	// Only explicitly terminal selectors can consume without a successor.
+	// The original stack is tail sig args id prevouts preimage MAP next payment auth.
+	end := asm(auth, payout, suffix)
+	for id, h := range p.methods {
+		if !h.Terminal {
+			continue
+		}
+		role := asm("OP_1 OP_EQUALVERIFY", key(2, h.Signer))
+		if p.issuer >= 0 && h.Signer == "" {
+			role = asm("OP_DUP OP_2 OP_EQUAL OP_IF OP_DROP", slice(2, p.layout[p.issuer].offset, 33),
+				"OP_ELSE OP_1 OP_EQUALVERIFY", key(2, ""), "OP_ENDIF")
+		}
+		if p.cosigner != nil {
+			// Stack ends in payment, role key. The 34-byte tail must contain
+			// exactly a positive P2PKH payment to that key, capped by the input.
+			role = asm(role, "OP_DUP OP_HASH160 1976a914 OP_SWAP OP_CAT 88ac OP_CAT",
+				pick(10), "OP_8 OP_SPLIT OP_ROT OP_EQUALVERIFY OP_BIN2NUM",
+				"OP_1", int64(p.value()+1), "OP_WITHIN OP_VERIFY")
+		}
+		terminal := asm(role, pick(8), "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT OP_SWAP OP_CHECKSIGVERIFY",
+			"OP_0 OP_EQUALVERIFY OP_DROP", p.terminalOutput().Bytes(), pick(7),
+			"OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE")
+		end = asm(pick(6), id, "OP_NUMEQUAL OP_IF", terminal, "OP_ELSE", end, "OP_ENDIF")
+	}
+	if p.carrier != 0 {
+		prefix = asm("OP_1 OP_DROP", prefix)
+	}
+	if p.cosigner != nil {
+		// Extra top item is the independent signature. Bind the only allowed
+		// method, a single prevout and the exact payout length before dispatch.
+		prefix = asm("OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT", p.cosigner,
+			"OP_CHECKSIGVERIFY", pick(2), p.terminalID, "OP_NUMEQUALVERIFY",
+			size(1, 36), size(5, 34), prefix)
+	}
+	// A seventh witness item is mandatory exactly for joint selectors.
+	// Save it below hashOutputs while the ordinary prefix verifies the preimage.
+	if slices.ContainsFunc(p.methods, func(m method) bool { return m.Cosigner != "" }) {
+
+		prefix = asm("OP_DEPTH OP_7 OP_NUMEQUAL OP_IF OP_TOALTSTACK OP_ELSE OP_0 OP_TOALTSTACK OP_ENDIF", prefix,
+			"OP_FROMALTSTACK OP_FROMALTSTACK OP_SWAP OP_TOALTSTACK")
+		joint := asm("OP_0 OP_EQUALVERIFY")
+		for id, m := range p.methods {
+			if m.Cosigner == "" {
+				continue
+			}
+			joint = asm(pick(4), id, "OP_NUMEQUAL OP_IF OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT", key(1, m.Cosigner), "OP_CHECKSIGVERIFY OP_ELSE", joint, "OP_ENDIF")
+		}
+		prefix = asm(prefix, joint)
+	}
+	return asm(prefix, p.dispatch(), end)
+}
+func (p *Program) terminalOutput() *tx.TransactionOutput {
+	lock := mustScriptValue(declaration(string(p.defaults["protocol"]), p.defaults["version"][0], "burn"))
+	return &tx.TransactionOutput{LockingScript: lock}
 }
 
 func (p *Program) Lock(a Asset) (*script.Script, error) {

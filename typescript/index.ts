@@ -11,11 +11,19 @@ import {
   Hash,
   type TransactionOutput,
 } from "@bsv/sdk";
-import { lock, text } from "./template.ts";
+import { lock, text, burnMarker } from "./template.ts";
 
 export type Asset = Record<string, number[]>;
 export type Field = { name: string; type: string; length: number };
-export type Method = { state: string[]; args: Field[]; code: number[] };
+export type Method = {
+  signer?: string;
+  payee?: string;
+  cosigner?: string;
+  terminal?: boolean;
+  state: string[];
+  args: Field[];
+  code: number[];
+};
 
 function requireValue(ok: unknown, why: string): asserts ok {
   if (!ok) throw Error(why);
@@ -49,6 +57,7 @@ function field(name: string, type: string, length = 0): Field {
     ["publicKey", 33],
     ["uint64", 8],
     ["bytes64", 64],
+    ["bytes32", 32],
   ]);
   requireValue(length === 0 && widths.has(type), "invalid type or length");
   return { name, type, length: widths.get(type)! };
@@ -96,6 +105,7 @@ function compile(source: string, depth: number, want: number) {
     .trim()
     .split(/\s+/);
   requireValue(tokens.length <= 256, "handler size");
+  const branches: { depth: number; alt: number; end?: [number, number] }[] = [];
   let alt = 0,
     last = -1;
   for (const op of tokens) {
@@ -103,6 +113,27 @@ function compile(source: string, depth: number, want: number) {
       delta = 0,
       literal = -1;
     switch (op) {
+      case "OP_IF":
+        requireValue(depth > 0, "missing condition");
+        branches.push({ depth: depth - 1, alt });
+        need = 1;
+        delta = -1;
+        break;
+      case "OP_ELSE": {
+        const b = branches.at(-1);
+        requireValue(b && !b.end, "unexpected ELSE");
+        b.end = [depth, alt];
+        depth = b.depth;
+        alt = b.alt;
+        break;
+      }
+      case "OP_ENDIF": {
+        const b = branches.pop();
+        requireValue(b, "unexpected ENDIF");
+        const [d, h] = b.end ?? [b.depth, b.alt];
+        requireValue(depth === d && alt === h, "unbalanced branches");
+        break;
+      }
       case "OP_DROP":
       case "OP_VERIFY":
         need = 1;
@@ -156,7 +187,10 @@ function compile(source: string, depth: number, want: number) {
     depth += delta;
     last = literal;
   }
-  requireValue(!alt && depth === want, "wrong result stack");
+  requireValue(
+    !branches.length && !alt && depth === want,
+    "wrong result stack",
+  );
   return Script.fromASM(tokens.join(" ")).toBinary();
 }
 
@@ -199,13 +233,32 @@ function pushValue(script: Script, v: number[]) {
   else script.writeBin(v);
 }
 
+export type ContractOptions = {
+  carrier?: number;
+  cosignedBurn?: { id: number; key: number[] };
+};
 export class Program {
+  private options: ContractOptions;
   private fields: Field[] = [];
   private methods: Method[] = [];
+  private controller: string;
   private defaults: Asset = {};
-  constructor(manifest: string, files: Record<string, string>) {
+  constructor(
+    manifest: string,
+    files: Record<string, string>,
+    options: ContractOptions = {},
+  ) {
+    this.options = structuredClone(options);
+    const carrier = options.carrier ?? 1;
+    requireValue(
+      Number.isSafeInteger(carrier) &&
+        carrier > 0 &&
+        carrier <= 2100000000000000,
+      "invalid carrier",
+    );
     const doc = parse(manifest, { maxAliasCount: 0 });
-    keys(doc, ["state", "methods"]);
+    keys(doc, ["state", "methods", "controller"]);
+    this.controller = doc.controller ?? "owner";
     requireValue(
       Array.isArray(doc.state) && doc.state.length <= 16,
       "invalid state",
@@ -226,8 +279,10 @@ export class Program {
       }
     }
     requireValue(
-      this.fields.some((f) => f.name === "owner" && f.type === "publicKey"),
-      "owner publicKey required",
+      this.fields.some(
+        (f) => f.name === this.controller && f.type === "publicKey",
+      ),
+      "controller publicKey required",
     );
     const count = Object.keys(doc.methods).length;
     requireValue(
@@ -236,7 +291,32 @@ export class Program {
     );
     for (let i = 0; i < count; i++) {
       const m = doc.methods[i];
-      keys(m, ["state", "arguments", "handler"]);
+      keys(m, [
+        "state",
+        "arguments",
+        "handler",
+        "signer",
+        "payee",
+        "cosigner",
+        "terminal",
+      ]);
+      for (const k of [m.signer, m.payee, m.cosigner])
+        if (k !== undefined)
+          requireValue(
+            this.fields.some((f) => f.name === k && f.type === "publicKey"),
+            "unknown key field",
+          );
+      requireValue(
+        m.terminal === undefined || typeof m.terminal === "boolean",
+        "invalid terminal",
+      );
+      if (m.terminal)
+        requireValue(
+          !m.payee &&
+            this.defaults.protocol?.length &&
+            this.defaults.version?.length === 1,
+          "invalid terminal defaults",
+        );
       ident(m.handler);
       const state: string[] = m.state ?? [],
         args: string[] = m.arguments ?? [];
@@ -255,11 +335,34 @@ export class Program {
         state.length + args.length,
         state.length + 2,
       );
-      this.methods.push({ state, args: args.map((t) => field("", t)), code });
+      this.methods.push({
+        signer: m.signer,
+        payee: m.payee,
+        cosigner: m.cosigner,
+        terminal: m.terminal,
+        state,
+        args: args.map((t) => field("", t)),
+        code,
+      });
+    }
+    const burn = options.cosignedBurn;
+    if (burn) {
+      requireValue(
+        options.carrier &&
+          Number.isInteger(burn.id) &&
+          this.methods[burn.id]?.terminal &&
+          !this.methods.some((m) => m.cosigner),
+        "invalid cosigned burn",
+      );
+      valid(field("cosigner", "publicKey"), burn.key);
     }
   }
   private validate(a: Asset) {
-    if (a.role) requireValue(Utils.toUTF8(a.role) === "contract", "invalid contract role");
+    if (a.role)
+      requireValue(
+        Utils.toUTF8(a.role) === "contract",
+        "invalid contract role",
+      );
     requireValue(
       Object.keys(a).length === this.fields.length,
       "wrong state fields",
@@ -273,14 +376,24 @@ export class Program {
   }
   lock(a: Asset) {
     this.validate(a);
-    return lock(this.fields, this.methods, a);
+    return lock(
+      this.fields,
+      this.methods,
+      a,
+      this.controller,
+      this.defaults,
+      this.options,
+    );
   }
   read(o: TransactionOutput) {
     const end = o.lockingScript.chunks.at(-1);
     requireValue(end?.op === 106 && end.data, "missing MAP");
     const chunks = Script.fromBinary(end.data).chunks;
     const start = chunks.length - 2 * this.fields.length;
-    requireValue(o.satoshis === 1 && start === 2, "invalid output");
+    requireValue(
+      o.satoshis === (this.options.carrier ?? 1) && start === 2,
+      "invalid output",
+    );
     const a: Asset = {};
     this.fields.forEach(
       (f, i) => (a[f.name] = [...(chunks[start + 2 * i + 1].data ?? [])]),
@@ -295,7 +408,10 @@ export class Program {
     this.validate(a);
     const m = this.methods[id];
     requireValue(
-      Number.isInteger(id) && m && m.args.length === args.length,
+      (!this.options.cosignedBurn || this.options.cosignedBurn.id === id) &&
+        Number.isInteger(id) &&
+        m &&
+        m.args.length === args.length,
       "invalid method or arity",
     );
     m.args.forEach((f, i) => valid(f, args[i]));
@@ -324,19 +440,40 @@ export class Program {
       next[k] = vm.stack[i];
     });
     const [v, auth] = vm.stack.slice(-2);
+    if (m.terminal) {
+      requireValue(
+        !v.length &&
+          auth.length === 1 &&
+          (auth[0] === 1 ||
+            (auth[0] === 2 &&
+              !m.signer &&
+              this.fields.some(
+                (f) => f.name === "issuer" && f.type === "publicKey",
+              ))),
+        "invalid terminal result",
+      );
+      return {
+        next: undefined,
+        payment: 0,
+        authorization: auth[0],
+        outputs: [{ satoshis: 0, lockingScript: burnMarker(this.defaults) }],
+      };
+    }
     requireValue(
       !auth.length || (auth.length === 1 && auth[0] === 1),
       "invalid authorization",
     );
     const payment = v.length ? value(v) : 0;
     const outputs: TransactionOutput[] = [
-      { satoshis: 1, lockingScript: this.lock(next) },
+      { satoshis: this.options.carrier ?? 1, lockingScript: this.lock(next) },
     ];
     if (payment)
       outputs.push({
         satoshis: payment,
         lockingScript: LockingScript.fromHex(
-          "76a914" + Utils.toHex(Hash.hash160(a.owner)) + "88ac",
+          "76a914" +
+            Utils.toHex(Hash.hash160(a[m.payee ?? this.controller])) +
+            "88ac",
         ),
       });
     return { next, payment, authorization: auth.length, outputs };
@@ -347,10 +484,13 @@ export class Program {
     id: number,
     args: number[][],
     sig: number[] = [],
+    second: number[] = [],
   ) {
     const r = this.build(this.read(prev), id, ...args);
     requireValue(
       Boolean(sig.length) === Boolean(r.authorization) &&
+        Boolean(second.length) ===
+          Boolean(this.methods[id].cosigner || this.options.cosignedBurn) &&
         tx.outputs.length >= r.outputs.length,
       "wrong authorization or outputs",
     );
@@ -368,8 +508,11 @@ export class Program {
     w.writeBin(tail.toArray()).writeBin(sig);
     pushValue(w, args.flat());
     w.writeNumber(id).writeBin(outs.toArray()).writeBin(preimage(tx, prev));
+    if (second.length) w.writeBin(second);
     tx.inputs[0].unlockingScript = w;
     verifyInput(tx, prev);
     return w;
   }
 }
+
+export { RecordProgram, type RecordSnapshot } from "./record.ts";

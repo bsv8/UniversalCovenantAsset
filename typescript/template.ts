@@ -1,5 +1,5 @@
-import { BigNumber, Script, LockingScript } from "@bsv/sdk";
-import type { Asset, Method, Field } from "./index.ts";
+import { BigNumber, Script, LockingScript, Utils } from "@bsv/sdk";
+import type { Asset, Method, Field, ContractOptions } from "./index.ts";
 
 export function push(data: number[]) {
   return new Script().writeBin(data).toBinary();
@@ -73,7 +73,34 @@ function check(d: number, f: Field) {
   return s;
 }
 
-export function lock(fields: Field[], methods: Method[], a: Asset) {
+export function burnMarker(defaults: Asset) {
+  return LockingScript.fromBinary([
+    0,
+    106,
+    ...[
+      text(address),
+      text("SET"),
+      text("app"),
+      text("uca"),
+      text("standardVersion"),
+      [1],
+      text("protocol"),
+      defaults.protocol,
+      text("version"),
+      defaults.version,
+      text("role"),
+      text("burn"),
+    ].flatMap(push),
+  ]);
+}
+export function lock(
+  fields: Field[],
+  methods: Method[],
+  a: Asset,
+  controller: string,
+  defaults: Asset,
+  options: ContractOptions,
+) {
   const map: number[] = [];
   const layout = new Map<string, Field & { offset: number }>();
   for (const f of fields) {
@@ -85,7 +112,24 @@ export function lock(fields: Field[], methods: Method[], a: Asset) {
       offset: map.length - v.length,
     });
   }
-  const owner = layout.get("owner")!.offset;
+  const key = (d: number, k = controller) =>
+    slice(d, layout.get(k)!.offset, 33);
+  function choose(d: number, role: "signer" | "payee") {
+    let result = key(d);
+    methods.forEach((m, i) => {
+      if (!m.terminal && m[role])
+        result = asm(
+          pick(d + 3),
+          i,
+          "OP_NUMEQUAL OP_IF",
+          key(d, m[role]),
+          "OP_ELSE",
+          result,
+          "OP_ENDIF",
+        );
+    });
+    return result;
+  }
   const groups = new Map<string, number[]>();
   methods.forEach((m, id) => {
     const k = JSON.stringify([m.state, m.args.map((f) => f.type)]);
@@ -141,7 +185,7 @@ export function lock(fields: Field[], methods: Method[], a: Asset) {
     dispatch = asm(match, "OP_IF", branch, "OP_ELSE", dispatch, "OP_ENDIF");
   }
   // tail ownerSig args id prevouts preimage -> ... MAP; save hashOutputs.
-  const prefix = asm(
+  let prefix = asm(
     "OP_DEPTH",
     6,
     "OP_NUMEQUALVERIFY",
@@ -173,7 +217,7 @@ export function lock(fields: Field[], methods: Method[], a: Asset) {
     "OP_DUP OP_1 OP_EQUAL OP_IF OP_DROP",
     pick(7),
     "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT",
-    slice(3, owner, 33),
+    choose(3, "signer"),
     "OP_CHECKSIGVERIFY OP_ELSE OP_0 OP_EQUALVERIFY",
     pick(7),
     "OP_0 OP_EQUALVERIFY OP_ENDIF",
@@ -182,7 +226,7 @@ export function lock(fields: Field[], methods: Method[], a: Asset) {
     "OP_DUP OP_BIN2NUM OP_0 OP_NUMNOTEQUAL OP_IF",
     check(0, { name: "", type: "uint64", length: 8 }),
     "1976a914 OP_CAT",
-    slice(2, owner, 33),
+    choose(2, "payee"),
     "OP_HASH160 OP_CAT 88ac OP_CAT OP_ELSE OP_DROP OP_0 OP_ENDIF OP_TOALTSTACK",
   );
   const suffix = asm(
@@ -191,17 +235,93 @@ export function lock(fields: Field[], methods: Method[], a: Asset) {
     "OP_SPLIT OP_NIP OP_SIZE",
     52 + map.length,
     "OP_SUB OP_SPLIT OP_DROP OP_SWAP OP_CAT",
-    push([1, 0, 0, 0, 0, 0, 0, 0]),
+    push(new Utils.Writer().writeUInt64LE(options.carrier ?? 1).toArray()),
     "OP_SWAP OP_CAT OP_FROMALTSTACK OP_CAT",
     pick(7),
     "OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE",
   );
+  let end = asm(auth, pay, suffix);
+  methods.forEach((m, id) => {
+    if (!m.terminal) return;
+    let role =
+      layout.get("issuer")?.type === "publicKey" && !m.signer
+        ? asm(
+            "OP_DUP OP_2 OP_EQUAL OP_IF OP_DROP",
+            key(2, "issuer"),
+            "OP_ELSE OP_1 OP_EQUALVERIFY",
+            key(2),
+            "OP_ENDIF",
+          )
+        : asm("OP_1 OP_EQUALVERIFY", key(2, m.signer));
+    if (options.cosignedBurn) {
+      role = asm(
+        role,
+        "OP_DUP OP_HASH160 1976a914 OP_SWAP OP_CAT 88ac OP_CAT",
+        pick(10),
+        "OP_8 OP_SPLIT OP_ROT OP_EQUALVERIFY OP_BIN2NUM OP_1",
+        options.carrier! + 1,
+        "OP_WITHIN OP_VERIFY",
+      );
+    }
+    const marker = burnMarker(defaults).toBinary();
+    const output = new Utils.Writer()
+      .writeUInt64LE(0)
+      .writeVarIntNum(marker.length)
+      .write(marker)
+      .toArray();
+    end = asm(
+      pick(6),
+      id,
+      "OP_NUMEQUAL OP_IF",
+      role,
+      pick(8),
+      "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT OP_SWAP OP_CHECKSIGVERIFY OP_0 OP_EQUALVERIFY OP_DROP",
+      push(output),
+      pick(7),
+      "OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE OP_ELSE",
+      end,
+      "OP_ENDIF",
+    );
+  });
+  if (options.carrier) prefix = asm("OP_1 OP_DROP", prefix);
+  const burn = options.cosignedBurn;
+  if (burn)
+    prefix = asm(
+      "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT",
+      push(burn.key),
+      "OP_CHECKSIGVERIFY",
+      pick(2),
+      burn.id,
+      "OP_NUMEQUALVERIFY",
+      size(1, 36),
+      size(5, 34),
+      prefix,
+    );
+  if (methods.some((m) => m.cosigner)) {
+    let joint = asm("OP_0 OP_EQUALVERIFY");
+    methods.forEach((m, i) => {
+      if (m.cosigner)
+        joint = asm(
+          pick(4),
+          i,
+          "OP_NUMEQUAL OP_IF OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT",
+          key(1, m.cosigner),
+          "OP_CHECKSIGVERIFY OP_ELSE",
+          joint,
+          "OP_ENDIF",
+        );
+    });
+    prefix = asm(
+      "OP_DEPTH OP_7 OP_NUMEQUAL OP_IF OP_TOALTSTACK OP_ELSE OP_0 OP_TOALTSTACK OP_ENDIF",
+      prefix,
+      "OP_FROMALTSTACK OP_FROMALTSTACK OP_SWAP OP_TOALTSTACK",
+      joint,
+    );
+  }
   const bytes = asm(
     prefix,
     dispatch,
-    auth,
-    pay,
-    suffix,
+    end,
     "OP_RETURN",
     push(text(address)),
     push(text("SET")),
