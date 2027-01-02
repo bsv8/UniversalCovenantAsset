@@ -12,6 +12,8 @@ Go 和 TypeScript 模板与 [kmn](../../BSV8_Engineering/docs/KeymasterNameProto
 
 **BRC 草案**　[中文版](BRC-uca.zh.md) · [English](BRC-uca.md)
 
+可变承载金额由 [manifest 的 carrierField](交易布局与调用约定.md#可变承载金额) 启用，合约可以增加余额，或按自身规则分次付款并保留后继输出。
+
 UCA 不强制任何业务方法。公共操作与具体方法之间的适配见 [UCA Hub](../../UniversalCovenantAssetHub/docs/README.md)。
 
 ## 从哪里开始

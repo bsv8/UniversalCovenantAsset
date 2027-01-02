@@ -9,6 +9,8 @@ import (
 	tx "github.com/bsv-blockchain/go-sdk/transaction"
 )
 
+const maxVariableBytes = 32768
+
 const mapAddress = "1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5"
 
 type mapField struct {
@@ -30,7 +32,25 @@ func width(fs []Field) int {
 func size(depth, n int) *script.Script {
 	return asm(pick(depth), "OP_SIZE", n, "OP_NUMEQUALVERIFY OP_DROP")
 }
+func rest(depth, start int) *script.Script {
+	return asm(pick(depth), start, "OP_SPLIT OP_NIP")
+}
+
+func checkVariable(depth int) *script.Script {
+	return asm(pick(depth), "OP_SIZE OP_1", maxVariableBytes+1, "OP_WITHIN OP_VERIFY OP_DROP")
+}
+
+// Encode the final value as a length-prefixed MAP push.
+func variablePush() *script.Script {
+	return asm("OP_SIZE OP_DUP", 76, "OP_LESSTHAN OP_IF OP_2 OP_NUM2BIN OP_1 OP_SPLIT OP_DROP OP_ELSE",
+		"OP_DUP", 256, "OP_LESSTHAN OP_IF OP_2 OP_NUM2BIN OP_1 OP_SPLIT OP_DROP 4c OP_SWAP OP_CAT OP_ELSE",
+		"OP_3 OP_NUM2BIN OP_2 OP_SPLIT OP_DROP 4d OP_SWAP OP_CAT OP_ENDIF OP_ENDIF OP_SWAP OP_CAT")
+}
+
 func checkField(depth int, f Field) *script.Script {
+	if f.Type == "varbytes" {
+		return checkVariable(depth)
+	}
 	s := size(depth, f.Length)
 	switch f.Type {
 	case "publicKey":
@@ -74,12 +94,24 @@ func (p *Program) dispatch() *script.Script {
 
 func (p *Program) branch(ids []int) *script.Script {
 	h := p.methods[ids[0]]
-	b := asm(size(4, width(h.args)))
+	b := new(script.Script)
+	if len(h.args) == 0 || h.args[len(h.args)-1].Type != "varbytes" {
+		b = asm(size(4, width(h.args)))
+	}
 	for j, idx := range h.fields {
-		b = asm(b, slice(j, p.layout[idx].offset, p.spec.State[idx].Length))
+		if p.spec.State[idx].Type == "varbytes" {
+			b = asm(b, rest(j, p.variableAt), "OP_1 OP_SPLIT OP_SWAP OP_BIN2NUM OP_DUP", 76,
+				"OP_LESSTHAN OP_IF OP_DROP OP_ELSE", 76, "OP_NUMEQUAL OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF OP_SPLIT OP_NIP OP_ENDIF")
+		} else {
+			b = asm(b, slice(j, p.layout[idx].offset, p.spec.State[idx].Length))
+		}
 	}
 	for j, f := range h.args {
-		b = asm(b, slice(4+len(h.fields)+j, width(h.args[:j]), f.Length), checkField(0, f))
+		arg := slice(4+len(h.fields)+j, width(h.args[:j]), f.Length)
+		if f.Type == "varbytes" {
+			arg = rest(4+len(h.fields)+j, width(h.args[:j]))
+		}
+		b = asm(b, arg, checkField(0, f))
 	}
 	// Check the selector even in the fallback group.
 	depth := 3 + len(h.fields) + len(h.args)
@@ -98,9 +130,13 @@ func (p *Program) merge(h method) *script.Script {
 	for j := len(h.fields) - 1; j >= 0; j-- {
 		idx := h.fields[j]
 		f, start := p.spec.State[idx], p.layout[idx].offset
+		if f.Type == "varbytes" {
+			b = asm(b, checkVariable(1), p.variableAt, "OP_SPLIT OP_DROP OP_SWAP", variablePush(), "OP_CAT")
+			continue
+		}
 		// ... replacement map -> ... replacement prefix remainder
 		b = asm(b, checkField(1, f), start, "OP_SPLIT")
-		if start+f.Length == p.mapSize {
+		if !p.variable && start+f.Length == p.mapSize {
 			b = asm(b, "OP_DROP OP_SWAP OP_CAT")
 		} else {
 			b = asm(b, f.Length, "OP_SPLIT OP_NIP OP_ROT OP_SWAP OP_CAT OP_CAT")
@@ -110,7 +146,12 @@ func (p *Program) merge(h method) *script.Script {
 }
 
 // Stack after extraction: tail ownerSig args id prevouts preimage MAP.
-func (p *Program) template() *script.Script {
+// Reserve three bytes so the encoded offset cannot change the template size.
+func mapPosition(n int) *script.Script {
+	return asm([]byte{byte(n), byte(n >> 8), byte(n >> 16)}, "OP_BIN2NUM")
+}
+
+func (p *Program) template(mapAt int) *script.Script {
 	// Select keys from the spent state, before any field replacement.
 	key := func(depth int, name string) *script.Script {
 		idx := p.owner
@@ -132,8 +173,12 @@ func (p *Program) template() *script.Script {
 		}
 		return out
 	}
+	extract := asm("OP_DUP OP_SIZE", 52+p.mapSize, "OP_SUB OP_SPLIT OP_NIP", p.mapSize, "OP_SPLIT OP_DROP")
+	if p.variable {
+		extract = asm("OP_DUP", mapPosition(107+mapAt), "OP_SPLIT OP_NIP OP_SIZE", 52, "OP_SUB OP_SPLIT OP_DROP")
+	}
 	prefix := asm("OP_DEPTH", 6, "OP_NUMEQUALVERIFY", pick(5), "OP_SIZE", 68, "OP_LESSTHANOREQUAL OP_VERIFY OP_DROP",
-		preimageCheck(), "OP_DUP OP_SIZE", 52+p.mapSize, "OP_SUB OP_SPLIT OP_NIP", p.mapSize, "OP_SPLIT OP_DROP",
+		preimageCheck(), extract,
 		pick(2), "OP_HASH256", slice(2, 4, 32), "OP_EQUALVERIFY",
 		slice(2, 0, 36), slice(2, 68, 36), "OP_EQUALVERIFY",
 		pick(1), "OP_SIZE", 40, "OP_SUB OP_SPLIT OP_NIP", 32, "OP_SPLIT OP_DROP OP_TOALTSTACK")
@@ -147,6 +192,29 @@ func (p *Program) template() *script.Script {
 		"OP_SUB OP_SPLIT OP_DROP OP_SWAP OP_CAT",
 		binary.LittleEndian.AppendUint64(nil, p.value()), "OP_SWAP OP_CAT OP_FROMALTSTACK OP_CAT", pick(7),
 		"OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE")
+	if p.variable {
+		// A three-byte CompactSize precedes scriptCode. Rebuild it for the successor.
+		amount := asm(binary.LittleEndian.AppendUint64(nil, p.value()))
+		if p.spec.CarrierField != "" {
+			amount = asm(slice(0, p.layout[p.balanceIndex].offset, 8), "OP_DUP OP_BIN2NUM OP_1", int64(maxCarrier+1), "OP_WITHIN OP_VERIFY")
+		}
+		suffix = asm(amount, rest(3, 107), mapPosition(mapAt), "OP_SPLIT OP_DROP OP_ROT OP_CAT OP_SIZE OP_DUP", 65536,
+			"OP_LESSTHAN OP_VERIFY OP_3 OP_NUM2BIN OP_2 OP_SPLIT OP_DROP fd OP_SWAP OP_CAT OP_SWAP OP_CAT OP_CAT",
+			"OP_FROMALTSTACK OP_CAT", pick(7),
+			"OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE")
+	}
+	if p.spec.CarrierField != "" {
+		// The signed preimage ends in value (8), sequence (4), hashOutputs (32), locktime and sighash (8).
+		offset := p.layout[p.balanceIndex].offset
+		prefix = asm(prefix, pick(1), "OP_SIZE", 52, "OP_SUB OP_SPLIT OP_NIP OP_8 OP_SPLIT OP_DROP", slice(1, offset, 8), "OP_EQUALVERIFY")
+	}
+	if p.spec.CarrierField != "" && !p.variable {
+		offset := p.layout[p.balanceIndex].offset
+		// Keep the successor amount below its script while reconstructing output zero.
+		suffix = asm(slice(0, offset, 8), "OP_DUP OP_BIN2NUM OP_1", int64(maxCarrier+1), "OP_WITHIN OP_VERIFY OP_SWAP",
+			pick(3), 104, "OP_SPLIT OP_NIP OP_SIZE", 52+p.mapSize, "OP_SUB OP_SPLIT OP_DROP OP_SWAP OP_CAT OP_CAT OP_FROMALTSTACK OP_CAT", pick(7),
+			"OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE")
+	}
 	// Only explicitly terminal selectors can consume without a successor.
 	// The original stack is tail sig args id prevouts preimage MAP next payment auth.
 	end := asm(auth, payout, suffix)
@@ -165,6 +233,10 @@ func (p *Program) template() *script.Script {
 			role = asm(role, "OP_DUP OP_HASH160 1976a914 OP_SWAP OP_CAT 88ac OP_CAT",
 				pick(10), "OP_8 OP_SPLIT OP_ROT OP_EQUALVERIFY OP_BIN2NUM",
 				"OP_1", int64(p.value()+1), "OP_WITHIN OP_VERIFY")
+		}
+		if p.spec.CarrierField != "" {
+			// Require output 1 to return the entire remaining balance to the signing role.
+			role = asm(role, "OP_DUP OP_HASH160 1976a914 OP_SWAP OP_CAT 88ac OP_CAT", slice(4, p.layout[p.balanceIndex].offset, 8), "OP_SWAP OP_CAT", slice(10, 0, 34), "OP_EQUALVERIFY")
 		}
 		terminal := asm(role, pick(8), "OP_SIZE OP_1SUB OP_SPLIT 41 OP_EQUALVERIFY 41 OP_CAT OP_SWAP OP_CHECKSIGVERIFY",
 			"OP_0 OP_EQUALVERIFY OP_DROP", p.terminalOutput().Bytes(), pick(7),
@@ -208,7 +280,10 @@ func (p *Program) Lock(a Asset) (*script.Script, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock := asm(p.template(), "OP_RETURN", []byte(mapAddress), []byte("SET"))
+	lock := asm(p.template(0), "OP_RETURN", []byte(mapAddress), []byte("SET"))
+	if p.variable {
+		lock = asm(p.template(len(*lock)), "OP_RETURN", []byte(mapAddress), []byte("SET"))
+	}
 	for i, f := range p.spec.State {
 		*lock = append(*lock, p.layout[i].prefix...)
 		*lock = append(*lock, a[f.Name]...)

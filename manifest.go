@@ -32,6 +32,7 @@ type Method struct {
 type manifest struct {
 	assembly.Options `yaml:",inline"`
 	Controller       string
+	CarrierField     string `yaml:"carrierField"`
 	State            []Field
 	Methods          map[int]Method
 }
@@ -42,16 +43,19 @@ type method struct {
 	code   *script.Script
 }
 type Program struct {
-	cosigner   []byte
-	terminalID int
-	carrier    uint64
-	spec       manifest
-	methods    []method
-	owner      int
-	issuer     int
-	defaults   Asset
-	layout     []mapField
-	mapSize    int // encoded mutable MAP suffix
+	cosigner     []byte
+	terminalID   int
+	carrier      uint64
+	balanceIndex int
+	spec         manifest
+	methods      []method
+	owner        int
+	issuer       int
+	defaults     Asset
+	layout       []mapField
+	mapSize      int // encoded mutable MAP suffix
+	variable     bool
+	variableAt   int // offset of the last field's value push opcode
 }
 
 var ident = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_]{0,31}$")
@@ -64,7 +68,7 @@ func field(f Field) (Field, error) {
 		return f, fmt.Errorf("invalid length for %s", f.Type)
 	}
 	switch f.Type {
-	case "string":
+	case "string", "varbytes":
 	case "uint8":
 		f.Length = 1
 	case "publicKey":
@@ -111,6 +115,12 @@ func Load(files fs.FS) (*Program, error) {
 		if e != nil {
 			return nil, e
 		}
+		if f.Type == "varbytes" {
+			if i != len(m.State)-1 {
+				return nil, fmt.Errorf("varbytes must be the final state field")
+			}
+			p.variable = true
+		}
 		if f.Name == "issuer" && f.Type == "publicKey" {
 			p.issuer = i
 		}
@@ -145,6 +155,12 @@ func Load(files fs.FS) (*Program, error) {
 			p.defaults[f.Name] = v
 		}
 	}
+	if m.CarrierField != "" {
+		p.balanceIndex = slices.IndexFunc(m.State, func(f Field) bool { return f.Name == m.CarrierField && f.Type == "uint64" })
+		if p.balanceIndex < 0 {
+			return nil, fmt.Errorf("carrierField must name a uint64 field")
+		}
+	}
 	if p.owner < 0 {
 		return nil, fmt.Errorf("controller publicKey required")
 	}
@@ -172,9 +188,9 @@ func Load(files fs.FS) (*Program, error) {
 			}
 			h.fields = append(h.fields, idx)
 		}
-		for _, a := range v.Arguments {
-			if a == "string" {
-				return nil, fmt.Errorf("arguments require fixed width")
+		for j, a := range v.Arguments {
+			if a == "string" || (a == "varbytes" && (!p.variable || j != len(v.Arguments)-1)) {
+				return nil, fmt.Errorf("arguments must be fixed width or end with varbytes in a variable program")
 			}
 			f, e := field(Field{Type: a})
 			if e != nil {

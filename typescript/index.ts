@@ -11,7 +11,7 @@ import {
   Hash,
   type TransactionOutput,
 } from "@bsv/sdk";
-import { lock, text, burnMarker } from "./template.ts";
+import { lock, text, burnMarker, maxVariableBytes } from "./template.ts";
 
 export type Asset = Record<string, number[]>;
 export type Field = { name: string; type: string; length: number };
@@ -53,6 +53,7 @@ function field(name: string, type: string, length = 0): Field {
     return { name, type, length };
   const widths = new Map([
     ["string", 0],
+    ["varbytes", 0],
     ["uint8", 1],
     ["publicKey", 33],
     ["uint64", 8],
@@ -79,6 +80,10 @@ function valid(f: Field, v: number[]) {
   if (f.type === "string") {
     requireValue(v.length > 0 && v.length <= 255, "invalid string length");
     new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(v));
+    return;
+  }
+  if (f.type === "varbytes") {
+    requireValue(v.length > 0 && v.length <= maxVariableBytes, "invalid varbytes length");
     return;
   }
   requireValue(v.length === f.length, "wrong width " + f.name);
@@ -242,6 +247,7 @@ export class Program {
   private fields: Field[] = [];
   private methods: Method[] = [];
   private controller: string;
+  private carrierField?: string;
   private defaults: Asset = {};
   constructor(
     manifest: string,
@@ -257,7 +263,7 @@ export class Program {
       "invalid carrier",
     );
     const doc = parse(manifest, { maxAliasCount: 0 });
-    keys(doc, ["state", "methods", "controller"]);
+    keys(doc, ["state", "methods", "controller", "carrierField"]);
     this.controller = doc.controller ?? "owner";
     requireValue(
       Array.isArray(doc.state) && doc.state.length <= 16,
@@ -278,6 +284,8 @@ export class Program {
         this.defaults[f.name] = v;
       }
     }
+    const variable = this.fields.findIndex((f) => f.type === "varbytes");
+    requireValue(variable === -1 || variable === this.fields.length - 1, "varbytes must be the final state field");
     requireValue(
       this.fields.some(
         (f) => f.name === this.controller && f.type === "publicKey",
@@ -327,7 +335,8 @@ export class Program {
         "invalid method state",
       );
       requireValue(
-        Array.isArray(args) && args.length <= 16 && !args.includes("string"),
+        Array.isArray(args) && args.length <= 16 &&
+          args.every((t, j) => t !== "string" && (t !== "varbytes" || (variable !== -1 && j === args.length - 1))),
         "invalid arguments",
       );
       const code = compile(
@@ -345,6 +354,14 @@ export class Program {
         code,
       });
     }
+    if (doc.carrierField !== undefined) {
+      requireValue(
+        this.fields.some((f) => f.name === doc.carrierField && f.type === "uint64") &&
+          options.carrier === undefined && options.cosignedBurn === undefined,
+        "carrierField requires a uint64 field and variable carrier",
+      );
+      this.carrierField = doc.carrierField;
+    }
     const burn = options.cosignedBurn;
     if (burn) {
       requireValue(
@@ -357,6 +374,9 @@ export class Program {
       valid(field("cosigner", "publicKey"), burn.key);
     }
   }
+  private outputAmount(a: Asset) {
+    return this.carrierField ? value(a[this.carrierField]) : this.options.carrier ?? 1;
+  }
   private validate(a: Asset) {
     if (a.role)
       requireValue(
@@ -368,6 +388,9 @@ export class Program {
       "wrong state fields",
     );
     for (const f of this.fields) valid(f, a[f.name]);
+    const satoshis = this.outputAmount(a);
+    requireValue(satoshis >= 1 && satoshis <= 2100000000000000, "invalid carrier");
+
   }
   create(values: Asset) {
     const a = structuredClone({ ...this.defaults, ...values });
@@ -383,6 +406,7 @@ export class Program {
       this.controller,
       this.defaults,
       this.options,
+      this.carrierField,
     );
   }
   read(o: TransactionOutput) {
@@ -391,7 +415,7 @@ export class Program {
     const chunks = Script.fromBinary(end.data).chunks;
     const start = chunks.length - 2 * this.fields.length;
     requireValue(
-      o.satoshis === (this.options.carrier ?? 1) && start === 2,
+      start === 2,
       "invalid output",
     );
     const a: Asset = {};
@@ -399,7 +423,7 @@ export class Program {
       (f, i) => (a[f.name] = [...(chunks[start + 2 * i + 1].data ?? [])]),
     );
     requireValue(
-      this.lock(a).toHex() === o.lockingScript.toHex(),
+      this.lock(a).toHex() === o.lockingScript.toHex() && o.satoshis === this.outputAmount(a),
       "noncanonical template",
     );
     return a;
@@ -436,7 +460,8 @@ export class Program {
     const next = structuredClone(a);
     requireValue(vm.stack.length === m.state.length + 2, "wrong result stack");
     m.state.forEach((k, i) => {
-      requireValue(vm.stack[i].length === a[k].length, "changed width");
+      const f = this.fields.find((field) => field.name === k)!;
+      requireValue(f.type === "varbytes" || vm.stack[i].length === a[k].length, "changed width");
       next[k] = vm.stack[i];
     });
     const [v, auth] = vm.stack.slice(-2);
@@ -452,12 +477,10 @@ export class Program {
               ))),
         "invalid terminal result",
       );
-      return {
-        next: undefined,
-        payment: 0,
-        authorization: auth[0],
-        outputs: [{ satoshis: 0, lockingScript: burnMarker(this.defaults) }],
-      };
+      const outputs: TransactionOutput[] = [{ satoshis: 0, lockingScript: burnMarker(this.defaults) }];
+      const payment = this.carrierField ? this.outputAmount(a) : 0;
+      if (payment) outputs.push(this.paymentOutput(a[auth[0] === 2 ? "issuer" : m.signer ?? this.controller], payment));
+      return { next: undefined, payment, authorization: auth[0], outputs };
     }
     requireValue(
       !auth.length || (auth.length === 1 && auth[0] === 1),
@@ -465,18 +488,16 @@ export class Program {
     );
     const payment = v.length ? value(v) : 0;
     const outputs: TransactionOutput[] = [
-      { satoshis: this.options.carrier ?? 1, lockingScript: this.lock(next) },
+      { satoshis: this.outputAmount(next), lockingScript: this.lock(next) },
     ];
-    if (payment)
-      outputs.push({
-        satoshis: payment,
-        lockingScript: LockingScript.fromHex(
-          "76a914" +
-            Utils.toHex(Hash.hash160(a[m.payee ?? this.controller])) +
-            "88ac",
-        ),
-      });
+    if (payment) outputs.push(this.paymentOutput(a[m.payee ?? this.controller], payment));
     return { next, payment, authorization: auth.length, outputs };
+  }
+  private paymentOutput(key: number[], satoshis: number): TransactionOutput {
+    return {
+      satoshis,
+      lockingScript: LockingScript.fromHex("76a914" + Utils.toHex(Hash.hash160(key)) + "88ac"),
+    };
   }
   unlock(
     tx: Transaction,
@@ -496,7 +517,7 @@ export class Program {
     );
     const tail = new Utils.Writer(),
       outs = new Utils.Writer();
-    for (const o of tx.outputs.slice(r.outputs.length)) {
+    for (const o of tx.outputs.slice(this.carrierField && this.methods[id].terminal ? 1 : r.outputs.length)) {
       const b = o.lockingScript.toBinary();
       tail.writeUInt64LE(o.satoshis!).writeVarIntNum(b.length).write(b);
     }

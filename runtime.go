@@ -40,6 +40,14 @@ func (p *Program) WithCosignedBurn(id int, key []byte) (*Program, error) {
 	return &q, nil
 }
 
+const maxCarrier = 2100000000000000
+
+func (p *Program) amount(a Asset) uint64 {
+	if field := p.spec.CarrierField; field != "" {
+		return binary.LittleEndian.Uint64(a[field])
+	}
+	return p.value()
+}
 func (p *Program) value() uint64 {
 	if p.carrier == 0 {
 		return 1
@@ -77,6 +85,12 @@ func validateFields(fields []Field, data []byte) error {
 	return nil
 }
 func resolve(f Field, v []byte) (Field, error) {
+	if f.Type == "varbytes" {
+		if len(v) == 0 || len(v) > maxVariableBytes {
+			return f, fmt.Errorf("invalid varbytes length for %s", f.Name)
+		}
+		f.Length = len(v)
+	}
 	if f.Type == "string" {
 		if len(v) == 0 || len(v) > 255 || !utf8.Valid(v) {
 			return f, fmt.Errorf("invalid string %s", f.Name)
@@ -114,10 +128,17 @@ func (p *Program) bind(a Asset) (*Program, error) {
 			return nil, fmt.Errorf("%s: %w", f.Name, err)
 		}
 		q.spec.State[i] = f
-		prefix := append([]byte(*asm([]byte(f.Name))), mustScriptValue(script.PushDataPrefix(make([]byte, f.Length)))...)
+		key := []byte(*asm([]byte(f.Name)))
+		if f.Type == "varbytes" {
+			q.variableAt = q.mapSize + len(key)
+		}
+		prefix := append(key, mustScriptValue(script.PushDataPrefix(a[f.Name]))...)
 		q.mapSize += len(prefix)
 		q.layout = append(q.layout, mapField{prefix: prefix, offset: q.mapSize})
 		q.mapSize += f.Length
+	}
+	if q.spec.CarrierField != "" && (q.carrier != 0 || q.amount(a) == 0 || q.amount(a) > maxCarrier) {
+		return nil, errors.New("invalid variable carrier")
 	}
 	return &q, nil
 }
@@ -133,7 +154,7 @@ func (p *Program) DescribeAsset(a Asset) (string, error) {
 // issuer, certificate and issuance history belongs to the asset protocol.
 func (p *Program) Read(o *tx.TransactionOutput) (Asset, error) {
 	invalid := errors.New("not a canonical UCA output")
-	if o == nil || o.Satoshis != p.value() || o.LockingScript == nil {
+	if o == nil || o.LockingScript == nil {
 		return Asset{}, invalid
 	}
 	c, e := script.DecodeScript(*o.LockingScript, script.DecodeOptionsParseOpReturn)
@@ -148,7 +169,7 @@ func (p *Program) Read(o *tx.TransactionOutput) (Asset, error) {
 		a[f.Name] = bytes.Clone(c[start+2*i+1].Data)
 	}
 	l, e := p.Lock(a)
-	if e != nil || !bytes.Equal(*l, *o.LockingScript) {
+	if e != nil || o.Satoshis != p.amount(a) || !bytes.Equal(*l, *o.LockingScript) {
 		return Asset{}, invalid
 	}
 	return a, nil
@@ -159,12 +180,11 @@ func (p *Program) arguments(id int, args [][]byte) ([]byte, error) {
 		return nil, errors.New("unknown method or wrong arity")
 	}
 	for i, f := range p.methods[id].args {
-		if len(args[i]) != f.Length {
-			return nil, fmt.Errorf("argument %d: wrong width", i)
+		if _, err := resolve(f, args[i]); err != nil {
+			return nil, fmt.Errorf("argument %d: %w", i, err)
 		}
 	}
-	data := bytes.Join(args, nil)
-	return data, validateFields(p.methods[id].args, data)
+	return bytes.Join(args, nil), nil
 }
 
 // Witness pushes must use minimal opcodes. MAP values always have explicit lengths.
@@ -216,7 +236,7 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 	}
 	for i, idx := range h.fields {
 		f := p.spec.State[idx]
-		if len(stack[i]) != f.Length {
+		if _, err := resolve(f, stack[i]); err != nil || (f.Type != "varbytes" && len(stack[i]) != f.Length) {
 			return r, fmt.Errorf("invalid result field %s", f.Name)
 		}
 		next[f.Name] = bytes.Clone(stack[i])
@@ -228,6 +248,19 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 		}
 		r.Authorization = auth[0]
 		r.Outputs = []*tx.TransactionOutput{p.terminalOutput()}
+		if p.spec.CarrierField != "" {
+			name := h.Signer
+			if name == "" {
+				name = p.spec.State[p.owner].Name
+			}
+			if r.Authorization == 2 {
+				name = "issuer"
+			}
+			r.Payment = p.amount(a)
+			if e := r.appendPayment(a[name]); e != nil {
+				return Result{}, e
+			}
+		}
 		return r, nil
 	}
 	r.Next = next
@@ -235,7 +268,7 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 	if e != nil {
 		return Result{}, e
 	}
-	r.Outputs = []*tx.TransactionOutput{{Satoshis: p.value(), LockingScript: lock}}
+	r.Outputs = []*tx.TransactionOutput{{Satoshis: p.amount(next), LockingScript: lock}}
 	if v := stack[n]; len(v) != 0 {
 		if len(v) != 8 || binary.LittleEndian.Uint64(v) >= 1<<53 {
 			return Result{}, errors.New("invalid payment")
@@ -246,19 +279,9 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 			if name == "" {
 				name = p.spec.State[p.owner].Name
 			}
-			key, e := ec.ParsePubKey(a[name])
-			if e != nil {
+			if e := r.appendPayment(a[name]); e != nil {
 				return Result{}, e
 			}
-			addr, e := script.NewAddressFromPublicKey(key, false)
-			if e != nil {
-				return Result{}, e
-			}
-			pay, e := p2pkh.Lock(addr)
-			if e != nil {
-				return Result{}, e
-			}
-			r.Outputs = append(r.Outputs, &tx.TransactionOutput{Satoshis: r.Payment, LockingScript: pay})
 		}
 	}
 	if v := stack[n+1]; len(v) > 0 {
@@ -268,6 +291,23 @@ func (p *Program) Build(a Asset, id int, args ...[]byte) (Result, error) {
 		r.Authorization = v[0]
 	}
 	return r, nil
+}
+
+func (r *Result) appendPayment(publicKey []byte) error {
+	key, e := ec.ParsePubKey(publicKey)
+	if e != nil {
+		return e
+	}
+	addr, e := script.NewAddressFromPublicKey(key, false)
+	if e != nil {
+		return e
+	}
+	pay, e := p2pkh.Lock(addr)
+	if e != nil {
+		return e
+	}
+	r.Outputs = append(r.Outputs, &tx.TransactionOutput{Satoshis: r.Payment, LockingScript: pay})
+	return nil
 }
 
 // Unlock accepts signatures over the final transaction. It checks the full
@@ -312,7 +352,11 @@ func (p *Program) unlock(t *tx.Transaction, id int, args [][]byte, ownerSig, sec
 	for _, in := range t.Inputs {
 		prev = append(prev, in.Bytes(true)[:36]...)
 	}
-	for _, o := range t.Outputs[len(r.Outputs):] {
+	start := len(r.Outputs)
+	if p.spec.CarrierField != "" && p.methods[id].Terminal {
+		start = 1
+	}
+	for _, o := range t.Outputs[start:] {
 		tail = append(tail, o.Bytes()...)
 	}
 	pre, e := t.CalcInputPreimage(0, sighash.AllForkID)

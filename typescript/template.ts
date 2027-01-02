@@ -5,6 +5,7 @@ export function push(data: number[]) {
   return new Script().writeBin(data).toBinary();
 }
 export const text = (s: string) => Array.from(new TextEncoder().encode(s));
+export const maxVariableBytes = 32768;
 export const address = "1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5";
 
 function asm(...parts: (string | number | bigint | number[])[]) {
@@ -54,7 +55,18 @@ const slice = (d: number, start: number, n: number) =>
   asm(pick(d), start, "OP_SPLIT OP_NIP", n, "OP_SPLIT OP_DROP");
 const size = (d: number, n: number) =>
   asm(pick(d), "OP_SIZE", n, "OP_NUMEQUALVERIFY OP_DROP");
+const rest = (d: number, start: number) => asm(pick(d), start, "OP_SPLIT OP_NIP");
+const mapPosition = (n: number) => asm(push([n & 255, (n >> 8) & 255, n >> 16]), "OP_BIN2NUM");
+
+function variablePush() {
+  return asm("OP_SIZE OP_DUP", 76, "OP_LESSTHAN OP_IF OP_2 OP_NUM2BIN OP_1 OP_SPLIT OP_DROP OP_ELSE",
+    "OP_DUP", 256, "OP_LESSTHAN OP_IF OP_2 OP_NUM2BIN OP_1 OP_SPLIT OP_DROP 4c OP_SWAP OP_CAT OP_ELSE",
+    "OP_3 OP_NUM2BIN OP_2 OP_SPLIT OP_DROP 4d OP_SWAP OP_CAT OP_ENDIF OP_ENDIF OP_SWAP OP_CAT");
+}
+
 function check(d: number, f: Field) {
+  if (f.type === "varbytes")
+    return asm(pick(d), "OP_SIZE OP_1", maxVariableBytes + 1, "OP_WITHIN OP_VERIFY OP_DROP");
   const s = size(d, f.length);
   if (f.type === "publicKey")
     return asm(
@@ -100,15 +112,20 @@ export function lock(
   controller: string,
   defaults: Asset,
   options: ContractOptions,
+  carrierField?: string,
+  mapAt = 0,
 ) {
   const map: number[] = [];
   const layout = new Map<string, Field & { offset: number }>();
+  const variable = fields.at(-1)?.type === "varbytes";
+  let variableAt = 0;
   for (const f of fields) {
+    if (f.type === "varbytes") variableAt = map.length + push(text(f.name)).length;
     const v = a[f.name];
     map.push(...push(text(f.name)), ...push(v));
     layout.set(f.name, {
       ...f,
-      length: v.length,
+      length: f.type === "varbytes" ? 0 : v.length,
       offset: map.length - v.length,
     });
   }
@@ -140,17 +157,21 @@ export function lock(
   for (const ids of groups.values()) {
     const m = methods[ids[0]],
       local = m.state.map((k) => layout.get(k)!);
-    const branch = size(
-      4,
-      m.args.reduce((n, f) => n + f.length, 0),
-    );
-    local.forEach((f, j) => branch.push(...slice(j, f.offset, f.length)));
+    const branch = m.args.at(-1)?.type === "varbytes"
+      ? []
+      : size(4, m.args.reduce((n, f) => n + f.length, 0));
+    local.forEach((f, j) => {
+      const item = f.type === "varbytes"
+        ? asm(rest(j, variableAt), "OP_1 OP_SPLIT OP_SWAP OP_BIN2NUM OP_DUP", 76,
+          "OP_LESSTHAN OP_IF OP_DROP OP_ELSE", 76, "OP_NUMEQUAL OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF OP_SPLIT OP_NIP OP_ENDIF")
+        : slice(j, f.offset, f.length);
+      branch.push(...item);
+    });
     let offset = 0;
     m.args.forEach((f, j) => {
-      branch.push(
-        ...slice(4 + local.length + j, offset, f.length),
-        ...check(0, f),
-      );
+      const depth = 4 + local.length + j;
+      const item = f.type === "varbytes" ? rest(depth, offset) : slice(depth, offset, f.length);
+      branch.push(...item, ...check(0, f));
       offset += f.length;
     });
     const depth = 3 + local.length + m.args.length;
@@ -167,9 +188,13 @@ export function lock(
       );
     branch.push(...asm(run, "OP_TOALTSTACK OP_TOALTSTACK", pick(local.length)));
     for (const f of local.reverse()) {
+      if (f.type === "varbytes") {
+        branch.push(...asm(check(1, f), variableAt, "OP_SPLIT OP_DROP OP_SWAP", variablePush(), "OP_CAT"));
+        continue;
+      }
       branch.push(...asm(check(1, f), f.offset, "OP_SPLIT"));
       branch.push(
-        ...(f.offset + f.length === map.length
+        ...(!variable && f.offset + f.length === map.length
           ? asm("OP_DROP OP_SWAP OP_CAT")
           : asm(f.length, "OP_SPLIT OP_NIP OP_ROT OP_SWAP OP_CAT OP_CAT")),
       );
@@ -194,11 +219,9 @@ export function lock(
     68,
     "OP_LESSTHANOREQUAL OP_VERIFY OP_DROP",
     preimageCheck(),
-    "OP_DUP OP_SIZE",
-    52 + map.length,
-    "OP_SUB OP_SPLIT OP_NIP",
-    map.length,
-    "OP_SPLIT OP_DROP",
+    variable
+      ? asm("OP_DUP", mapPosition(107 + mapAt), "OP_SPLIT OP_NIP OP_SIZE", 52, "OP_SUB OP_SPLIT OP_DROP")
+      : asm("OP_DUP OP_SIZE", 52 + map.length, "OP_SUB OP_SPLIT OP_NIP", map.length, "OP_SPLIT OP_DROP"),
     pick(2),
     "OP_HASH256",
     slice(2, 4, 32),
@@ -229,7 +252,7 @@ export function lock(
     choose(2, "payee"),
     "OP_HASH160 OP_CAT 88ac OP_CAT OP_ELSE OP_DROP OP_0 OP_ENDIF OP_TOALTSTACK",
   );
-  const suffix = asm(
+  let suffix = asm(
     pick(2),
     104,
     "OP_SPLIT OP_NIP OP_SIZE",
@@ -240,6 +263,26 @@ export function lock(
     pick(7),
     "OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE",
   );
+  const carrier = carrierField ? layout.get(carrierField) : undefined;
+  if (carrier) {
+    prefix = asm(prefix, pick(1), "OP_SIZE", 52, "OP_SUB OP_SPLIT OP_NIP OP_8 OP_SPLIT OP_DROP",
+      slice(1, carrier.offset, 8), "OP_EQUALVERIFY");
+  }
+  if (carrier && !variable) {
+    suffix = asm(slice(0, carrier.offset, 8), "OP_DUP OP_BIN2NUM OP_1", 2100000000000001,
+      "OP_WITHIN OP_VERIFY OP_SWAP", pick(3), 104, "OP_SPLIT OP_NIP OP_SIZE", 52 + map.length,
+      "OP_SUB OP_SPLIT OP_DROP OP_SWAP OP_CAT OP_CAT OP_FROMALTSTACK OP_CAT", pick(7),
+      "OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE");
+  }
+  if (variable) {
+    const amount = carrier
+      ? asm(slice(0, carrier.offset, 8), "OP_DUP OP_BIN2NUM OP_1", 2100000000000001, "OP_WITHIN OP_VERIFY")
+      : push(new Utils.Writer().writeUInt64LE(options.carrier ?? 1).toArray());
+    suffix = asm(amount, rest(3, 107), mapPosition(mapAt), "OP_SPLIT OP_DROP OP_ROT OP_CAT OP_SIZE OP_DUP", 65536,
+      "OP_LESSTHAN OP_VERIFY OP_3 OP_NUM2BIN OP_2 OP_SPLIT OP_DROP fd OP_SWAP OP_CAT OP_SWAP OP_CAT OP_CAT",
+      "OP_FROMALTSTACK OP_CAT", pick(7),
+      "OP_CAT OP_HASH256 OP_FROMALTSTACK OP_EQUALVERIFY OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_TRUE");
+  }
   let end = asm(auth, pay, suffix);
   methods.forEach((m, id) => {
     if (!m.terminal) return;
@@ -262,6 +305,10 @@ export function lock(
         options.carrier! + 1,
         "OP_WITHIN OP_VERIFY",
       );
+    }
+    if (carrier) {
+      role = asm(role, "OP_DUP OP_HASH160 1976a914 OP_SWAP OP_CAT 88ac OP_CAT",
+        slice(4, carrier.offset, 8), "OP_SWAP OP_CAT", slice(10, 0, 34), "OP_EQUALVERIFY");
     }
     const marker = burnMarker(defaults).toBinary();
     const output = new Utils.Writer()
@@ -329,5 +376,7 @@ export function lock(
   );
   if (bytes.length < 253 || bytes.length > 65535)
     throw Error("unsupported script size");
+  if (variable && mapAt === 0)
+    return lock(fields, methods, a, controller, defaults, options, carrierField, bytes.length - map.length);
   return LockingScript.fromBinary(bytes);
 }
